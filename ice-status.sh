@@ -1,100 +1,339 @@
 #!/bin/bash
 
-# Endpunkte
+# ── Konfiguration ──────────────────────────────────────────────────────────
 TRIP_ENDPOINT="https://iceportal.de/api1/rs/tripInfo/trip"
 STATUS_ENDPOINT="https://iceportal.de/api1/rs/status"
+PRODUCTS_ENDPOINT="https://iceportal.de/bap/api/products"
 
-ZIEL_BAHNHOF="${1:-Kassel-Wilhelmshöhe}"
+DEFAULT_STATION="Kassel-Wilhelmshöhe"
 
-# JSON holen
-trip=$(curl -s "$TRIP_ENDPOINT")
-status=$(curl -s "$STATUS_ENDPOINT")
+# Optionale Konfigurationsdatei: STATION="…", INTERVAL_CFG=…
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/spezitrack/config"
+[[ -f "$CONFIG" ]] && source "$CONFIG"
 
-# Variablen extrahieren
-train=$(echo "$trip" | jq -r '.trip.vzn')
-date=$(echo "$trip" | jq -r '.trip.tripDate')
-final=$(echo "$trip" | jq -r '.trip.stopInfo.finalStationName')
-nextEva=$(echo "$trip" | jq -r '.trip.stopInfo.actualNext')
-lastEva=$(echo "$trip" | jq -r '.trip.stopInfo.actualLast')
-speed=$(echo "$status" | jq '.speed // 0' | awk '{printf("%.0f", $1)}')
+ZIEL_BAHNHOF="${1:-${STATION:-$DEFAULT_STATION}}"
+INTERVAL="${ICE_INTERVAL:-${INTERVAL_CFG:-30}}"
 
-# Nächster Halt finden
-nextStop=$(echo "$trip" | jq -r --arg eva "$nextEva" '.trip.stops[] | select(.station.evaNr == $eva)')
-nextName=$(echo "$nextStop" | jq -r '.station.name')
-arrEpoch=$(echo "$nextStop" | jq -r '.timetable.actualArrivalTime')
-depEpoch=$(echo "$nextStop" | jq -r '.timetable.actualDepartureTime')
-arrDelay=$(echo "$nextStop" | jq -r '.timetable.arrivalDelay // ""')
-depDelay=$(echo "$nextStop" | jq -r '.timetable.departureDelay // ""')
-delayReason=$(echo "$nextStop" | jq -r '.delayReasons[0].text // ""')
+MAX_WIDTH="${ICE_MAX_WIDTH:-78}"        # obere Grenze der Box-Breite
+MIN_COLS=40                             # darunter: Hinweis statt Layout
 
-# Zeiten formatieren
-arrTime=$(date -r $((arrEpoch / 1000)) +"%H:%M")
-depTime=$(date -r $((depEpoch / 1000)) +"%H:%M")
+# Interaktiv nur, wenn stdout UND stdin ein Terminal sind und nicht per
+# ICE_ONCE=1 unterbunden. Sonst: einmalige Ausgabe in Klartext (Pipe-tauglich).
+if [[ -t 1 && -t 0 && "${ICE_ONCE:-0}" != "1" ]]; then
+  INTERACTIVE=1
+else
+  INTERACTIVE=0
+fi
 
-# Letzter Halt
-lastStopName=$(echo "$trip" | jq -r --arg eva "$lastEva" '.trip.stops[] | select(.station.evaNr == $eva) | .station.name')
+# ── Farben / Escapes ───────────────────────────────────────────────────────
+if [[ "$INTERACTIVE" == "1" ]]; then
+  BOLD=$'\e[1m'; DIM=$'\e[2m'; RESET=$'\e[0m'
+  RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'; CYAN=$'\e[36m'
+  CLR=$'\e[K'
+else
+  BOLD=; DIM=; RESET=; RED=; GREEN=; YELLOW=; CYAN=; CLR=
+fi
 
-# Aufenthalt berechnen
-standMin=$(( (depEpoch - arrEpoch) / 60000 ))
+# ── Layout-Zustand (wird bei Resize neu berechnet) ─────────────────────────
+BW=60; INNER=56; TERM_COLS=80
+TOP=""; MID=""; BOT=""
 
-# Wunschbahnhof
-fav_stop=$(echo "$trip" | jq -r --arg name "$ZIEL_BAHNHOF" '.trip.stops[] | select(.station.name == $name)')
+repeat() { local i s=""; for (( i=0; i<$2; i++ )); do s+="$1"; done; printf '%s' "$s"; }
 
-# Spezi-Verfügbarkeit
-products=$(curl -s https://iceportal.de/bap/api/products)
-spezi_status=$(echo "$products" | jq -r '.[] | select(.ecmId == 13294226) | .available')
-
-# Bahn Expert URL
-bahn_expert_url="https://bahn.expert/details/$(echo "$train" | sed 's/ /%20/')/"
-
-# --- Ausgabe ---
-SEP="+----------------------------------------------------------+"
-
-box() {
-  local content="$1"
-  local vis
-  vis=$(printf '%s' "$content" | python3 -c "
-import unicodedata, sys
-def w(c):
-    cp = ord(c)
-    if cp == 0xFE0F: return 0                                    # Variation Selector-16
-    if unicodedata.category(c).startswith('M'): return 0         # Combining marks (e.g. decomposed umlauts)
-    if unicodedata.east_asian_width(c) in ('W', 'F'): return 2
-    if 0x2300 <= cp <= 0x2BFF or 0x1F000 <= cp <= 0x1FFFF: return 2
-    return 1
-text = unicodedata.normalize('NFC', sys.stdin.read())            # normalise ü/ö/ä to single code points
-print(sum(w(c) for c in text))
-")
-  local pad=$(( 56 - vis ))
-  (( pad < 0 )) && pad=0
-  printf "| %s%-${pad}s |\n" "$content" ""
+compute_width() {
+  local cols
+  cols=$(tput cols 2>/dev/null)
+  [[ "$cols" =~ ^[0-9]+$ ]] || cols=80
+  TERM_COLS=$cols
+  BW=$cols
+  (( BW > MAX_WIDTH )) && BW=$MAX_WIDTH
+  INNER=$(( BW - 4 ))
+  (( INNER < 1 )) && INNER=1
 }
 
-echo ""
-echo "$SEP"
-box "🚆 ICE $train  –  $date"
-echo "$SEP"
-box "📍 Letzter Halt      : $lastStopName"
-box "⏭️  Nächster Halt     : $nextName"
-box "🕓 Ankunft (soll/ist): $arrTime${arrDelay:+ ($arrDelay)}"
-box "🕒 Abfahrt (soll/ist): $depTime${depDelay:+ ($depDelay)}"
-box "🚬 Aufenthalt        : ${standMin} min"
-box "🏁 Endstation        : $final"
-box "💨 Geschwindigkeit   : $speed km/h"
-[[ -n "$delayReason" ]] && box "🔴 Grund Verspätung  : $delayReason"
-echo "$SEP"
-box "🔗 Bahn Expert: $bahn_expert_url"
-echo "$SEP"
-if [[ -n "$fav_stop" ]]; then
-  fav_arr=$(echo "$fav_stop" | jq -r '.timetable.actualArrivalTime')
-  fav_delay=$(echo "$fav_stop" | jq -r '.timetable.arrivalDelay // ""')
-  fav_time=$(date -r $((fav_arr / 1000)) +"%H:%M")
-  box "📌 $ZIEL_BAHNHOF: Ankunft $fav_time${fav_delay:+ ($fav_delay)}"
+build_lines() {
+  local mid; mid=$(repeat "─" $(( BW - 2 )))
+  TOP="┌${mid}┐"
+  MID="├${mid}┤"
+  BOT="└${mid}┘"
+}
+
+# ── Breiten-/Layout-Helfer ─────────────────────────────────────────────────
+
+# fit "<inhalt>" <breite>: schneidet ANSI-bewusst auf <breite> sichtbare
+# Zellen zu (mit … bei Überlänge) und füllt sonst mit Leerzeichen auf.
+fit() {
+  printf '%s' "$1" | python3 -c '
+import sys, unicodedata, re
+width = int(sys.argv[1])
+s = sys.stdin.read()
+ansi = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+def cw(c):
+    cp = ord(c)
+    if cp == 0xFE0F or unicodedata.category(c).startswith("M"): return 0
+    if 0x2500 <= cp <= 0x25FF: return 1                 # Box-/Block-/Formelemente
+    if unicodedata.east_asian_width(c) in ("W", "F"): return 2
+    if 0x2300 <= cp <= 0x2BFF or 0x1F000 <= cp <= 0x1FFFF: return 2
+    return 1
+toks = []; i = 0; n = len(s)
+while i < n:
+    m = ansi.match(s, i)
+    if m: toks.append(("e", m.group(0))); i = m.end()
+    else: toks.append(("c", s[i])); i += 1
+total = sum(cw(v) for k, v in toks if k == "c")
+out = []; vis = 0
+if total <= width:
+    out = [v for _, v in toks]; vis = total
+else:
+    open_color = False
+    for k, v in toks:
+        if k == "e":
+            out.append(v)
+            if v.endswith("m"): open_color = v not in ("\x1b[0m", "\x1b[m")
+            continue
+        w = cw(v)
+        if vis + w > width - 1: break
+        out.append(v); vis += w
+    out.append("…"); vis += 1
+    if open_color: out.append("\x1b[0m")
+res = "".join(out)
+if vis < width: res += " " * (width - vis)
+sys.stdout.write(res)
+' "$2"
+}
+
+# Eine Inhaltszeile in die Box rahmen.
+box() { printf '│ %s │%s' "$(fit "$1" "$INNER")" "$CLR"; }
+
+# Balken der Breite <w> mit Füllstand <pct> (0..100).
+bar() {
+  local pct="$1" w="$2" filled
+  filled=$(( pct * w / 100 ))
+  (( filled < 0 )) && filled=0
+  (( filled > w )) && filled=$w
+  printf '%s%s' "$(repeat "█" "$filled")" "$(repeat "░" $(( w - filled )))"
+}
+
+# Sparkline aus Ganzzahlen.
+spark() {
+  local ticks=(▁ ▂ ▃ ▄ ▅ ▆ ▇ █) out="" v max=1 idx
+  for v in "$@"; do (( v > max )) && max=$v; done
+  for v in "$@"; do idx=$(( v * 7 / max )); out+="${ticks[idx]}"; done
+  printf '%s' "$out"
+}
+
+# ── sonstige Helfer ────────────────────────────────────────────────────────
+
+fmt_time() {
+  local ms="$1"
+  [[ "$ms" =~ ^[0-9]+$ ]] || { printf '%s' "--:--"; return; }
+  date -r $((ms / 1000)) +"%H:%M"
+}
+
+fmt_delay() {
+  local d="$1" n
+  [[ -z "$d" ]] && return
+  n=${d//[!0-9-]/}
+  if [[ "$n" =~ ^-?[0-9]+$ ]] && (( n > 0 )); then
+    printf ' %s(+%s)%s' "$RED" "$n" "$RESET"
+  elif [[ "$n" =~ ^-?[0-9]+$ ]] && (( n < 0 )); then
+    printf ' %s(%s)%s' "$GREEN" "$n" "$RESET"
+  fi
+}
+
+notify() {
+  [[ "$INTERACTIVE" == "1" ]] || return
+  command -v osascript >/dev/null 2>&1 || return
+  osascript -e "display notification \"$2\" with title \"$1\"" >/dev/null 2>&1
+}
+
+# ── Datenbeschaffung ───────────────────────────────────────────────────────
+SPEED_HIST=()
+PREV_SPEZI=""
+FAV_NOTIFIED=0
+
+fetch_data() {
+  local trip status products nextStop fav_stop nextEva lastEva arrEpoch depEpoch now mins
+  trip=$(curl -s --max-time 5 "$TRIP_ENDPOINT")
+  train=$(jq -r '.trip.vzn // empty' <<<"$trip" 2>/dev/null)
+
+  if [[ -z "$train" ]]; then
+    CONNECTED=0
+    return
+  fi
+  CONNECTED=1
+
+  status=$(curl -s --max-time 5 "$STATUS_ENDPOINT")
+  products=$(curl -s --max-time 5 "$PRODUCTS_ENDPOINT")
+
+  date=$(jq -r '.trip.tripDate' <<<"$trip")
+  final=$(jq -r '.trip.stopInfo.finalStationName' <<<"$trip")
+  nextEva=$(jq -r '.trip.stopInfo.actualNext' <<<"$trip")
+  lastEva=$(jq -r '.trip.stopInfo.actualLast' <<<"$trip")
+  speed=$(jq '.speed // 0' <<<"$status" | awk '{printf("%.0f", $1)}')
+
+  nextStop=$(jq -r --arg eva "$nextEva" '.trip.stops[] | select(.station.evaNr == $eva)' <<<"$trip")
+  nextName=$(jq -r '.station.name' <<<"$nextStop")
+  arrEpoch=$(jq -r '.timetable.actualArrivalTime' <<<"$nextStop")
+  depEpoch=$(jq -r '.timetable.actualDepartureTime' <<<"$nextStop")
+  arrDelay=$(jq -r '.timetable.arrivalDelay // ""' <<<"$nextStop")
+  depDelay=$(jq -r '.timetable.departureDelay // ""' <<<"$nextStop")
+  delayReason=$(jq -r '.delayReasons[0].text // ""' <<<"$nextStop")
+  ARR_EPOCH="$arrEpoch"
+
+  arrTime=$(fmt_time "$arrEpoch")
+  depTime=$(fmt_time "$depEpoch")
+  lastStopName=$(jq -r --arg eva "$lastEva" '.trip.stops[] | select(.station.evaNr == $eva) | .station.name' <<<"$trip")
+  LAST_DEP_EPOCH=$(jq -r --arg eva "$lastEva" '.trip.stops[] | select(.station.evaNr == $eva) | .timetable.actualDepartureTime // empty' <<<"$trip")
+
+  if [[ "$arrEpoch" =~ ^[0-9]+$ && "$depEpoch" =~ ^[0-9]+$ ]]; then
+    standMin=$(( (depEpoch - arrEpoch) / 60000 ))
+  else
+    standMin="?"
+  fi
+
+  fav_stop=$(jq -r --arg name "$ZIEL_BAHNHOF" '.trip.stops[] | select(.station.name == $name)' <<<"$trip")
+  if [[ -n "$fav_stop" ]]; then
+    FAV_ARR_MS=$(jq -r '.timetable.actualArrivalTime // empty' <<<"$fav_stop")
+    fav_time=$(fmt_time "$FAV_ARR_MS")
+    fav_delay=$(jq -r '.timetable.arrivalDelay // ""' <<<"$fav_stop")
+  else
+    FAV_ARR_MS=""; fav_time=""; fav_delay=""
+  fi
+
+  spezi_status=$(jq -r '.[] | select(.ecmId == 13294226) | .available' <<<"$products" 2>/dev/null)
+  bahn_expert_url="https://bahn.expert/details/${train// /%20}/"
+
+  # Geschwindigkeitsverlauf (begrenzt).
+  [[ "$speed" =~ ^[0-9]+$ ]] && SPEED_HIST+=( "$speed" )
+  (( ${#SPEED_HIST[@]} > 240 )) && SPEED_HIST=( "${SPEED_HIST[@]: -240}" )
+
+  # Benachrichtigungen (nur interaktiv, flankengesteuert).
+  if [[ "$spezi_status" == "true" && "$PREV_SPEZI" != "true" ]]; then
+    notify "SpeziTrack 🥤" "Krombacher Spezi ist jetzt verfügbar!"
+  fi
+  PREV_SPEZI="$spezi_status"
+  if [[ "$FAV_ARR_MS" =~ ^[0-9]+$ ]]; then
+    now=$(( $(date +%s) * 1000 ))
+    mins=$(( (FAV_ARR_MS - now) / 60000 ))
+    if (( mins >= 0 && mins <= 5 )) && [[ "$FAV_NOTIFIED" != "1" ]]; then
+      notify "SpeziTrack 🚆" "In ${mins} min: ${ZIEL_BAHNHOF}"
+      FAV_NOTIFIED=1
+    fi
+    (( mins > 5 )) && FAV_NOTIFIED=0
+  fi
+}
+
+# ── Ausgabe aufbauen (in $BODY) ────────────────────────────────────────────
+build_body() {
+  local out="" now pct barw n keep start recent
+
+  if (( TERM_COLS < MIN_COLS )); then
+    BODY="$CLR"$'\n'"  ${YELLOW}⚠ Terminal zu schmal${RESET} (min. ${MIN_COLS} Spalten).$CLR"$'\n'
+    return
+  fi
+
+  if [[ "$CONNECTED" != "1" ]]; then
+    out+="$CLR"$'\n'
+    out+="$TOP$CLR"$'\n'
+    out+="$(box "${YELLOW}🚫 Nicht mit WIFIonICE verbunden${RESET}")"$'\n'
+    out+="$(box "${DIM}Warte auf Verbindung …${RESET}")"$'\n'
+    out+="$BOT$CLR"$'\n'
+    BODY="$out"
+    return
+  fi
+
+  out+="$CLR"$'\n'
+  out+="$TOP$CLR"$'\n'
+  out+="$(box "${CYAN}${BOLD}🚆 ICE $train${RESET}  –  $date")"$'\n'
+  out+="$MID$CLR"$'\n'
+  out+="$(box "📍 Letzter Halt      : $lastStopName")"$'\n'
+  out+="$(box "⏭️  Nächster Halt     : ${BOLD}$nextName${RESET}")"$'\n'
+
+  # Streckenfortschritt zwischen letztem und nächstem Halt.
+  if [[ "$LAST_DEP_EPOCH" =~ ^[0-9]+$ && "$ARR_EPOCH" =~ ^[0-9]+$ ]] && (( ARR_EPOCH > LAST_DEP_EPOCH )); then
+    now=$(( $(date +%s) * 1000 ))
+    pct=$(( (now - LAST_DEP_EPOCH) * 100 / (ARR_EPOCH - LAST_DEP_EPOCH) ))
+    (( pct < 0 )) && pct=0; (( pct > 100 )) && pct=100
+    barw=$(( INNER - 6 )); (( barw < 1 )) && barw=1
+    out+="$(box "$(bar "$pct" "$barw") ${pct}%")"$'\n'
+  fi
+
+  out+="$(box "🕓 Ankunft (soll/ist): $arrTime$(fmt_delay "$arrDelay")")"$'\n'
+  out+="$(box "🕒 Abfahrt (soll/ist): $depTime$(fmt_delay "$depDelay")")"$'\n'
+  out+="$(box "🚬 Aufenthalt        : ${standMin} min")"$'\n'
+  out+="$(box "🏁 Endstation        : $final")"$'\n'
+  out+="$(box "💨 Geschwindigkeit   : ${CYAN}$speed km/h${RESET}")"$'\n'
+
+  # Geschwindigkeits-Sparkline (nur wenn Historie vorhanden).
+  n=${#SPEED_HIST[@]}
+  if (( n > 1 )); then
+    keep=$(( INNER - 24 )); (( keep < 1 )) && keep=1
+    start=0; (( n > keep )) && start=$(( n - keep ))
+    recent=( "${SPEED_HIST[@]:start}" )
+    out+="$(box "📈 Verlauf           : ${CYAN}$(spark "${recent[@]}")${RESET}")"$'\n'
+  fi
+
+  [[ -n "$delayReason" ]] && out+="$(box "🔴 Grund Verspätung  : ${RED}$delayReason${RESET}")"$'\n'
+  out+="$MID$CLR"$'\n'
+  out+="$(box "🔗 Bahn Expert: $bahn_expert_url")"$'\n'
+  out+="$MID$CLR"$'\n'
+  if [[ -n "$fav_time" ]]; then
+    out+="$(box "📌 $ZIEL_BAHNHOF: Ankunft $fav_time$(fmt_delay "$fav_delay")")"$'\n'
+  fi
+  if [[ "$spezi_status" == "true" ]]; then
+    out+="$(box "${GREEN}🥤 Krombacher Spezi ist VERFÜGBAR!${RESET}")"$'\n'
+  else
+    out+="$(box "${RED}❌ Krombacher Spezi leider nicht verfügbar.${RESET}")"$'\n'
+  fi
+  out+="$BOT$CLR"$'\n'
+
+  BODY="$out"
+}
+
+footer() {
+  printf '%s  ⟳ %s · nächste in %2ds · [r] jetzt · [q] beenden%s' \
+    "$DIM" "$LAST_UPDATE" "$1" "$RESET"
+}
+
+render() {
+  printf '\e[H%s%s\n\e[J' "$BODY" "$(fit "$(footer "$1")" "$TERM_COLS")"
+}
+
+# ── Hauptprogramm ──────────────────────────────────────────────────────────
+compute_width
+build_lines
+
+if [[ "$INTERACTIVE" != "1" ]]; then
+  fetch_data
+  build_body
+  printf '%s\n' "$BODY"
+  exit 0
 fi
-if [[ "$spezi_status" == "true" ]]; then
-  box "🥤 Krombacher Spezi ist VERFÜGBAR!"
-else
-  box "❌ Krombacher Spezi leider nicht verfügbar."
-fi
-echo "$SEP"
-echo ""
+
+printf '\e[?1049h\e[?25l'
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'printf "\e[?25h\e[?1049l"' EXIT
+trap 'RESIZED=1' WINCH
+RESIZED=0
+
+while :; do
+  fetch_data
+  compute_width; build_lines; build_body
+  LAST_UPDATE=$(date +%H:%M:%S)
+  remaining=$INTERVAL
+  while (( remaining > 0 )); do
+    if [[ "$RESIZED" == "1" ]]; then
+      RESIZED=0; compute_width; build_lines; build_body
+    fi
+    render "$remaining"
+    if IFS= read -rsn1 -t 1 key; then
+      case "$key" in
+        q|Q) exit 0 ;;
+        r|R) break ;;
+      esac
+    fi
+    (( remaining-- ))
+  done
+done
