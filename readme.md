@@ -83,9 +83,14 @@ Dauerhafte Voreinstellungen unter `~/.config/spezitrack/config` (wird als Shell-
 Datei eingelesen; CLI-Argument und Umgebungsvariablen haben Vorrang):
 
 ```bash
-STATION="Fulda"        # Standard-Zielbahnhof
+STATION="Fulda"        # fester Zielbahnhof; ohne Angabe automatisch (siehe unten)
 INTERVAL_CFG=15        # Standard-Aktualisierungsintervall in Sekunden
 ```
+
+Ohne Argument und ohne `STATION` wählt SpeziTrack den Zielbahnhof selbst: den
+ersten aus Kassel-Wilhelmshöhe und Hamburg Hbf, der noch vor dem Zug liegt. Ist
+Kassel auf dem Weg nach Hamburg passiert, ist Hamburg Hbf das Ziel, in
+Gegenrichtung umgekehrt.
 
 > **Warum kein `watch`?** `watch` berechnet Emoji-/Zeichenbreiten selbst und
 > positioniert den Cursor neu – zusammen mit `tmux` und Terminals wie `ghostty`

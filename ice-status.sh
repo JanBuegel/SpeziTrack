@@ -8,12 +8,16 @@ STATUS_ENDPOINT="https://iceportal.de/api1/rs/status"
 PRODUCTS_ENDPOINT="https://iceportal.de/bap/api/products"
 
 DEFAULT_STATION="Kassel-Wilhelmshöhe"
+# Without a chosen station, the first of these still ahead is the target, so Hamburg takes over
+# once Kassel is passed and vice versa. With neither ahead, DEFAULT_STATION.
+AUTO_STATIONS='["Kassel-Wilhelmshöhe", "Hamburg Hbf"]'
 
 # Optionale Konfigurationsdatei: STATION="…", INTERVAL_CFG=…
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/spezitrack/config"
 [[ -f "$CONFIG" ]] && source "$CONFIG"
 
-ZIEL_BAHNHOF="${1:-${STATION:-$DEFAULT_STATION}}"
+MANUAL_STATION="${1:-${STATION:-}}"
+ZIEL_BAHNHOF="${MANUAL_STATION:-$DEFAULT_STATION}"
 INTERVAL="${ICE_INTERVAL:-${INTERVAL_CFG:-30}}"
 
 MAX_WIDTH="${ICE_MAX_WIDTH:-78}"        # obere Grenze der Box-Breite
@@ -232,6 +236,16 @@ fetch_data() {
     standMin="?"
   fi
 
+  if [[ -z "$MANUAL_STATION" ]]; then
+    # First of AUTO_STATIONS at or after the next stop, ignoring the origin.
+    ZIEL_BAHNHOF=$(jq -r --arg eva "$nextEva" --argjson auto "$AUTO_STATIONS" '
+      .trip.stops as $s
+      | ([$s[].station.evaNr] | index($eva)) as $n
+      | if $n == null then empty
+        else [ $s[([$n, 1] | max):][] | .station.name | select(. as $x | any($auto[]; . == $x)) ] | first // empty
+        end' <<<"$trip" 2>/dev/null)
+    [[ -n "$ZIEL_BAHNHOF" ]] || ZIEL_BAHNHOF="$DEFAULT_STATION"
+  fi
   fav_stop=$(jq -r --arg name "$ZIEL_BAHNHOF" '.trip.stops[] | select(.station.name == $name)' <<<"$trip")
   if [[ -n "$fav_stop" ]]; then
     FAV_ARR_MS=$(jq -r '.timetable.actualArrivalTime // empty' <<<"$fav_stop")
