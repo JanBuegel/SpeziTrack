@@ -1,7 +1,9 @@
 #!/bin/bash
 
 # ── Konfiguration ──────────────────────────────────────────────────────────
-TRIP_ENDPOINT="https://iceportal.de/api1/rs/tripInfo/trip"
+TRIP_ENDPOINT="https://iceportal.de/api1/rs/trip"
+# Format vor Dezember 2026, für Züge mit älterer Portal-Software.
+LEGACY_TRIP_ENDPOINT="https://iceportal.de/api1/rs/tripInfo/trip"
 STATUS_ENDPOINT="https://iceportal.de/api1/rs/status"
 PRODUCTS_ENDPOINT="https://iceportal.de/bap/api/products"
 
@@ -127,8 +129,40 @@ spark() {
 fmt_time() {
   local ms="$1"
   [[ "$ms" =~ ^[0-9]+$ ]] || { printf '%s' "--:--"; return; }
-  date -r $((ms / 1000)) +"%H:%M"
+  # GNU date (Linux) takes -d @epoch, BSD date (macOS) takes -r epoch.
+  date -d "@$((ms / 1000))" +"%H:%M" 2>/dev/null || date -r $((ms / 1000)) +"%H:%M"
 }
+
+# Converts the current trip format (/api1/rs/trip: flat stops, one event per stop, ISO times,
+# position as an index) into the legacy shape the rest of the script reads. Legacy input passes through.
+TRIP_TO_LEGACY='
+def ms: if type == "string" then (sub("\\.[0-9]+"; "") | fromdateiso8601 * 1000) else null end;
+def delay($planned; $actual):
+  if $planned and $actual then ((($actual - $planned) / 60000) | round)
+    | if . > 0 then "+\(.)" else "\(.)" end
+  else "" end;
+if (.stops | type) == "array" then
+  .stops as $s
+  | (if (.actualNextStop | type) == "number" and .actualNextStop < ($s | length) then .actualNextStop else null end) as $n
+  | { trip: {
+      vzn: (.vzn // ((.displayValue // "") | sub("^[A-Za-z]+ "; ""))),
+      tripDate: (($s[0].scheduledTime // "")[0:10]),
+      stopInfo: {
+        finalStationName: $s[-1].stationName,
+        actualNext: (if $n == null then null else $s[$n].stationEvaNumber end),
+        actualLast: (if $n == null or $n == 0 then null else $s[$n - 1].stationEvaNumber end)
+      },
+      stops: [ $s[]
+        | (.scheduledTime | ms) as $p
+        | ((.actualTime | ms) // $p) as $a
+        | { station: { name: .stationName, evaNr: .stationEvaNumber },
+            timetable: (if .eventType == "DEPARTURE"
+              then { scheduledDepartureTime: $p, actualDepartureTime: $a, departureDelay: delay($p; $a) }
+              else { scheduledArrivalTime: $p, actualArrivalTime: $a, arrivalDelay: delay($p; $a) } end),
+            delayReasons: ((if .cancelled then [{ text: "Halt entfällt" }] else [] end)
+              + [ .notifications[]? | { text } ]) } ]
+    } }
+else . end'
 
 fmt_delay() {
   local d="$1" n
@@ -155,6 +189,11 @@ FAV_NOTIFIED=0
 fetch_data() {
   local trip status products nextStop fav_stop nextEva lastEva arrEpoch depEpoch now mins
   trip=$(curl -s --max-time 5 "$TRIP_ENDPOINT")
+  # The new endpoint answers 404 as JSON on trains with older portal software.
+  if [[ "$(jq -r '.stops | type' <<<"$trip" 2>/dev/null)" != "array" ]]; then
+    trip=$(curl -s --max-time 5 "$LEGACY_TRIP_ENDPOINT")
+  fi
+  trip=$(jq -c "$TRIP_TO_LEGACY" <<<"$trip" 2>/dev/null)
   train=$(jq -r '.trip.vzn // empty' <<<"$trip" 2>/dev/null)
 
   if [[ -z "$train" ]]; then
@@ -184,7 +223,8 @@ fetch_data() {
   arrTime=$(fmt_time "$arrEpoch")
   depTime=$(fmt_time "$depEpoch")
   lastStopName=$(jq -r --arg eva "$lastEva" '.trip.stops[] | select(.station.evaNr == $eva) | .station.name' <<<"$trip")
-  LAST_DEP_EPOCH=$(jq -r --arg eva "$lastEva" '.trip.stops[] | select(.station.evaNr == $eva) | .timetable.actualDepartureTime // empty' <<<"$trip")
+  # The current format has no departure time for intermediate stops: the arrival is close enough for the bar.
+  LAST_DEP_EPOCH=$(jq -r --arg eva "$lastEva" '.trip.stops[] | select(.station.evaNr == $eva) | .timetable.actualDepartureTime // .timetable.actualArrivalTime // empty' <<<"$trip")
 
   if [[ "$arrEpoch" =~ ^[0-9]+$ && "$depEpoch" =~ ^[0-9]+$ ]]; then
     standMin=$(( (depEpoch - arrEpoch) / 60000 ))
@@ -201,7 +241,8 @@ fetch_data() {
     FAV_ARR_MS=""; fav_time=""; fav_delay=""
   fi
 
-  spezi_status=$(jq -r '.[] | select(.ecmId == 13294226) | .available' <<<"$products" 2>/dev/null)
+  # Current catalogue: status.available; older one: available at the top level.
+  spezi_status=$(jq -r '.[] | select(.ecmId == 13294226) | if (.status | type) == "object" then .status.available else .available end' <<<"$products" 2>/dev/null)
   bahn_expert_url="https://bahn.expert/details/${train// /%20}/"
 
   # Geschwindigkeitsverlauf (begrenzt).
@@ -260,8 +301,11 @@ build_body() {
   fi
 
   out+="$(box "🕓 Ankunft (soll/ist): $arrTime$(fmt_delay "$arrDelay")")"$'\n'
-  out+="$(box "🕒 Abfahrt (soll/ist): $depTime$(fmt_delay "$depDelay")")"$'\n'
-  out+="$(box "🚬 Aufenthalt        : ${standMin} min")"$'\n'
+  # The current portal format only gives the arrival at intermediate stops.
+  if [[ "$depEpoch" =~ ^[0-9]+$ ]]; then
+    out+="$(box "🕒 Abfahrt (soll/ist): $depTime$(fmt_delay "$depDelay")")"$'\n'
+  fi
+  [[ "$standMin" != "?" ]] && out+="$(box "🚬 Aufenthalt        : ${standMin} min")"$'\n'
   out+="$(box "🏁 Endstation        : $final")"$'\n'
   out+="$(box "💨 Geschwindigkeit   : ${CYAN}$speed km/h${RESET}")"$'\n'
 
